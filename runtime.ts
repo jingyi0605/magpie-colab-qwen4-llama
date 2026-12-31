@@ -27,6 +27,7 @@ import {
   checkPublicApiStatus,
   discoverQuotaProject,
   fetchAssignments,
+  refreshAccessToken,
   resolveColabOAuthClient,
 } from "./oauth.ts";
 import {
@@ -108,6 +109,7 @@ export class RuntimeManager {
   private readonly magpie?: MagpieApi;
   private readonly log: (level: "info" | "warn" | "error", msg: string) => void;
   private readonly runtimes = new Map<string, AccountRuntime>();
+  private readonly gpuCooldownUntil = new Map<string, number>();
   private readonly slotLock = new AsyncSemaphore(1);
   private readonly watchdogTimer: ReturnType<typeof setInterval>;
 
@@ -547,9 +549,19 @@ export class RuntimeManager {
 
     await this.reserveSlot(rt, "checking_session", signal);
 
+    let accessToken = auth.access || "";
+    if (auth.refresh && (!accessToken || (typeof auth.expires === "number" && Date.now() >= auth.expires - 60_000))) {
+      try {
+        const refreshed = await refreshAccessToken(auth.refresh, this.cfg, signal);
+        accessToken = refreshed.access;
+      } catch (e) {
+        this.log("warn", `[${rt.identity.sessionName}] Pre-boot token refresh failed: ${String(e)}`);
+      }
+    }
+
     let quotaProjectId = rt.identity.quotaProjectId || this.cfg.quotaProjectId;
-    if (!quotaProjectId && this.cfg.usePublicApi && auth.access) {
-      quotaProjectId = await discoverQuotaProject(auth.access, this.cfg.proxyUrl, signal);
+    if (!quotaProjectId && this.cfg.usePublicApi && accessToken) {
+      quotaProjectId = await discoverQuotaProject(accessToken, this.cfg.proxyUrl, signal);
       if (quotaProjectId) {
         rt.identity.quotaProjectId = quotaProjectId;
         writeCachedQuotaProject(rt.paths, quotaProjectId);
@@ -558,8 +570,8 @@ export class RuntimeManager {
     }
 
     let usePublicApi = false;
-    if (this.cfg.usePublicApi && quotaProjectId && auth.access) {
-      const pubCheck = await checkPublicApiStatus(auth.access, quotaProjectId, this.cfg.proxyUrl, signal);
+    if (this.cfg.usePublicApi && quotaProjectId && accessToken) {
+      const pubCheck = await checkPublicApiStatus(accessToken, quotaProjectId, this.cfg.proxyUrl, signal);
       if (pubCheck.ok) {
         usePublicApi = true;
       } else if (pubCheck.enableUrl) {
@@ -577,48 +589,77 @@ export class RuntimeManager {
       usePublicApi ? quotaProjectId : "colab-cli",
     );
 
-    const alive = await this.hasLiveRemoteSession(rt, auth, usePublicApi, signal);
+    const alive = await this.hasLiveRemoteSession(rt, { ...auth, access: accessToken }, usePublicApi, signal);
     if (!alive) {
       const targetGpu = this.cfg.gpu;
       const allowFallback = this.isOptionEnabled(OPTION_FALLBACK_L4, true);
-      const candidates: Array<"G4" | "A100" | "L4" | "H100"> = [targetGpu];
-      if (allowFallback) {
-        for (const fb of ["A100", "L4"] as const) {
-          if (!candidates.includes(fb)) candidates.push(fb);
-        }
+      const nowMs = Date.now();
+      const candidates: Array<"G4" | "A100" | "L4" | "H100"> = [];
+      const targetCooldown = this.gpuCooldownUntil.get(targetGpu) ?? 0;
+      if (targetGpu === "L4" || !allowFallback || nowMs >= targetCooldown) {
+        candidates.push(targetGpu);
+      } else {
+        this.log(
+          "info",
+          `[${rt.identity.sessionName}] Skipping ${targetGpu} (${Math.ceil((targetCooldown - nowMs) / 1000)}s cooldown left after recent resource_exhausted); going straight to L4.`,
+        );
+      }
+      if (allowFallback && !candidates.includes("L4")) {
+        candidates.push("L4");
       }
 
       let allocated = false;
       let lastAllocErr: unknown = null;
       for (let i = 0; i < candidates.length; i++) {
         const gpu = candidates[i];
-        rt.bootStage = i === 0 ? `allocating_${gpu}` : `allocating_${gpu}_fallback`;
-        this.persist(rt);
-        this.log("info", `[${rt.identity.sessionName}] Allocating Colab ${gpu} (publicApi=${usePublicApi})...`);
-        try {
-          await colabNewGpu(rt.paths, rt.identity.sessionName, gpu, this.cfg, signal, usePublicApi);
-          rt.gpuAllocated = gpu;
-          allocated = true;
-          break;
-        } catch (err) {
-          lastAllocErr = err;
-          if (signal.aborted) throw err;
-          // Only stop fallback if account genuinely already holds an active remote assignment.
-          let hasActive = false;
-          if (auth.access) {
-            try {
-              const list = await fetchAssignments(auth.access, this.cfg.proxyUrl, signal);
-              hasActive = list.length > 0;
-            } catch {
-              // Ignore probe failure and continue fallback.
+        const maxAttempts = gpu === "L4" ? 2 : 1;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          rt.bootStage =
+            gpu === targetGpu
+              ? `allocating_${gpu}${attempt > 1 ? `_retry${attempt}` : ""}`
+              : `allocating_${gpu}_fallback${attempt > 1 ? `_retry${attempt}` : ""}`;
+          this.persist(rt);
+          this.log(
+            "info",
+            `[${rt.identity.sessionName}] Allocating Colab ${gpu} (attempt ${attempt}/${maxAttempts}, publicApi=${usePublicApi})...`,
+          );
+          try {
+            await colabNewGpu(rt.paths, rt.identity.sessionName, gpu, this.cfg, signal, usePublicApi);
+            this.gpuCooldownUntil.delete(gpu);
+            rt.gpuAllocated = gpu;
+            allocated = true;
+            break;
+          } catch (err) {
+            lastAllocErr = err;
+            if (signal.aborted) throw err;
+            // Only stop fallback if account genuinely already holds an active remote assignment.
+            let hasActive = false;
+            if (accessToken) {
+              try {
+                const list = await fetchAssignments(accessToken, this.cfg.proxyUrl, signal);
+                hasActive = list.length > 0;
+              } catch {
+                // Ignore probe failure and continue fallback.
+              }
+            }
+            if (hasActive) {
+              throw err;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            if (gpu !== "L4" && /precondition|resource_exhausted|503|capacity|超时/i.test(msg)) {
+              // Avoid wasting 36s on an exhausted flagship GPU on every retry for 5 minutes.
+              this.gpuCooldownUntil.set(gpu, Date.now() + 5 * 60_000);
+            }
+            this.log(
+              "warn",
+              `[${rt.identity.sessionName}] ${gpu} attempt ${attempt}/${maxAttempts} failed (${truncateText(msg, 120)}).`,
+            );
+            if (attempt < maxAttempts) {
+              await sleep(2500, signal);
             }
           }
-          if (hasActive) {
-            throw err;
-          }
-          const msg = err instanceof Error ? err.message : String(err);
-          this.log("warn", `[${rt.identity.sessionName}] ${gpu} unavailable (${truncateText(msg, 120)}); trying next candidate.`);
         }
+        if (allocated) break;
       }
       if (!allocated) throw lastAllocErr ?? new Error("无法分配任何可用的 Colab GPU");
       rt.hasRemoteVm = true;

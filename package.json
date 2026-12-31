@@ -1,6 +1,6 @@
 {
   "name": "magpie-colab-qwen4-llama",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Lean Magpie provider plugin for on-demand Google Colab G4/L4 running Unsloth Qwen4-35B-A3B via official llama.cpp CUDA prebuilt binaries, SSH port forwarding, CU balance card, and stream-aware idle auto-shutdown.",
   "type": "module",
   "main": "./index.ts",
