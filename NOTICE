@@ -1,0 +1,9 @@
+Third-Party Notices
+
+Portions of OAuth PKCE authorization flow, Google Colab CCU usage querying,
+and multi-account directory isolation scaffolding in this repository are
+derived from Rikka06/magpie-colab-qwen4:
+
+  https://github.com/Rikka06/magpie-colab-qwen4
+  Copyright (c) 2026 Rikka06
+  Licensed under the MIT License

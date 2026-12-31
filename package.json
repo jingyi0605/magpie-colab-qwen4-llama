@@ -18,7 +18,8 @@
     "runtime.ts",
     "boot_llama.py",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "keywords": [
     "opencode",
