@@ -1,0 +1,66 @@
+{
+  "name": "magpie-colab-qwen4-llama",
+  "version": "1.0.0",
+  "description": "Lean Magpie provider plugin for on-demand Google Colab G4/L4 running Unsloth Qwen4-35B-A3B via official llama.cpp CUDA prebuilt binaries, SSH port forwarding, CU balance card, and stream-aware idle auto-shutdown.",
+  "type": "module",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "types.ts",
+    "config.ts",
+    "accounts.ts",
+    "oauth.ts",
+    "colab.ts",
+    "runtime.ts",
+    "boot_llama.py",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "colab",
+    "qwen4",
+    "llama.cpp"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jingyi0605/magpie-colab-qwen4-llama.git"
+  },
+  "homepage": "https://github.com/jingyi0605/magpie-colab-qwen4-llama#readme",
+  "magpie": {
+    "name": "Colab Qwen4 (llama.cpp)",
+    "summary": {
+      "en": "On-demand Google Colab G4/L4 running Unsloth Qwen4-35B-A3B (UD-Q6_K, 256K, Vision) via llama-server with SSH tunnel, CU balance card, and idle auto-stop.",
+      "zh": "按需拉起 Google Colab G4/L4 运行 Unsloth Qwen4-35B-A3B（llama-server 预编译包 + UD-Q6_K + 256K + 视觉），SSH 直连免隧道域名，支持用量卡片与空闲自动释放。"
+    },
+    "icon": "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2214%22%20fill%3D%22%231a1f2e%22%2F%3E%3Ccircle%20cx%3D%2224%22%20cy%3D%2232%22%20r%3D%2212%22%20fill%3D%22none%22%20stroke%3D%22%23f9ab00%22%20stroke-width%3D%226%22%2F%3E%3Ccircle%20cx%3D%2240%22%20cy%3D%2232%22%20r%3D%2212%22%20fill%3D%22none%22%20stroke%3D%22%23e37400%22%20stroke-width%3D%226%22%2F%3E%3C%2Fsvg%3E",
+    "maxConcurrency": 2,
+    "maxAccounts": 2,
+    "options": {
+      "gpu": "G4",
+      "idleTimeoutSec": 1200,
+      "maxActiveVm": 1,
+      "basePort": 18081,
+      "bootTimeoutSec": 600,
+      "modelRepo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "modelAlias": "Qwen4-35B-A3B",
+      "g4Quant": "UD-Q6_K",
+      "g4CtxSize": 262144,
+      "l4Quant": "UD-Q3_K_XL",
+      "l4CtxSize": 32768,
+      "sshKeyPath": "",
+      "colabBin": "colab",
+      "quotaProjectId": "",
+      "usePublicApi": true,
+      "proxyUrl": ""
+    }
+  }
+}
