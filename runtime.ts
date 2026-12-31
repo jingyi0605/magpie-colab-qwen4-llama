@@ -53,6 +53,7 @@ export interface AccountRuntime {
   activeStreams: number;
   lastActiveAt: number;
   startedAt: number | null;
+  bootStartedAt: number | null;
   gpuAllocated: string;
   quantLoaded: string;
   ctxLoaded: number;
@@ -168,6 +169,7 @@ export class RuntimeManager {
       activeStreams: 0,
       lastActiveAt: persisted?.lastActiveAt || Date.now(),
       startedAt: persisted?.startedAt ?? null,
+      bootStartedAt: null,
       gpuAllocated: persisted?.gpuAllocated || "",
       quantLoaded: persisted?.quantLoaded || "",
       ctxLoaded: persisted?.ctxLoaded || 0,
@@ -361,6 +363,7 @@ export class RuntimeManager {
       }
       rt.slotReserved = true;
       rt.state = "booting";
+      rt.bootStartedAt = Date.now();
       rt.bootStage = stage;
       rt.lastError = "";
       this.persist(rt);
@@ -389,9 +392,11 @@ export class RuntimeManager {
     } catch {
       // Non-fatal.
     }
+    let remoteCount: number | null = null;
     if (auth.access) {
       try {
         const list = await fetchAssignments(auth.access, this.cfg.proxyUrl, signal);
+        remoteCount = list.length;
         if (list.length === 0) return false;
       } catch {
         // Continue to SSH probe.
@@ -405,7 +410,18 @@ export class RuntimeManager {
       this.cfg,
       { timeoutMs: 25_000, signal, usePublicApi },
     );
-    return probe.exitCode === 0 && probe.stdout.includes("__COLAB_SSH_ALIVE__");
+    if (probe.exitCode === 0 && probe.stdout.includes("__COLAB_SSH_ALIVE__")) {
+      return true;
+    }
+    // If a remote VM is genuinely alive for this account, do NOT fall through
+    // to `colab new` (which would collide with the active VM or hit 429).
+    if (remoteCount !== null && remoteCount > 0) {
+      const detail = truncateText(`${probe.stderr}\n${probe.stdout}`, 280);
+      throw new Error(
+        `已有在线 Colab 实例 (${rt.identity.sessionName})，但 SSH 探测失败 (exit ${probe.exitCode}): ${detail || "unknown"}`,
+      );
+    }
+    return false;
   }
 
   private async ensureTunnelHealthy(
@@ -440,7 +456,7 @@ export class RuntimeManager {
         }
       });
 
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + (force ? 60_000 : 45_000);
       while (Date.now() < deadline) {
         if (signal?.aborted) {
           handle.kill();
@@ -508,6 +524,7 @@ export class RuntimeManager {
         .finally(() => {
           rt.bootPromise = null;
           rt.bootAbort = null;
+          rt.bootStartedAt = null;
           if (rt.activeStreams === 0 && !rt.stopPromise && (rt.state === "running" || rt.tunnel || rt.hasRemoteVm)) {
             this.armIdleTimer(rt);
           }
@@ -589,6 +606,29 @@ export class RuntimeManager {
       usePublicApi ? quotaProjectId : "colab-cli",
     );
 
+    // Fast path: if this account already has a booted remote VM in sessions.json
+    // and only the local SSH tunnel dropped, try re-opening the tunnel directly
+    // before spending extra SSH sessions on probes / re-uploads / boot_llama.py.
+    if (rt.hasRemoteVm && hasLocalSessionEntry(rt.paths, rt.identity.sessionName)) {
+      rt.bootStage = "reconnecting_ssh_tunnel";
+      this.persist(rt);
+      try {
+        await this.ensureTunnelHealthy(rt, usePublicApi, signal);
+        rt.state = "running";
+        rt.bootStage = "ready";
+        rt.lastError = "";
+        rt.lastActiveAt = Date.now();
+        this.persist(rt);
+        this.log("info", `[${rt.identity.sessionName}] Reconnected SSH tunnel to live llama-server.`);
+        return;
+      } catch (e) {
+        this.log(
+          "warn",
+          `[${rt.identity.sessionName}] Fast tunnel reconnect failed (${truncateText(String(e), 120)}); falling back to full session check.`,
+        );
+      }
+    }
+
     const alive = await this.hasLiveRemoteSession(rt, { ...auth, access: accessToken }, usePublicApi, signal);
     if (!alive) {
       const targetGpu = this.cfg.gpu;
@@ -646,9 +686,14 @@ export class RuntimeManager {
               throw err;
             }
             const msg = err instanceof Error ? err.message : String(err);
+            if (/429|RATE_LIMIT_EXCEEDED|Quota exceeded/i.test(msg)) {
+              throw new Error(
+                "Colab Public API 创建实例触发每分钟限流 (429)，请等待约 30–60 秒后重试。",
+              );
+            }
             if (gpu !== "L4" && /precondition|resource_exhausted|503|capacity|超时/i.test(msg)) {
-              // Avoid wasting 36s on an exhausted flagship GPU on every retry for 5 minutes.
-              this.gpuCooldownUntil.set(gpu, Date.now() + 5 * 60_000);
+              // Avoid wasting ~36s on an exhausted flagship GPU on every retry for 10 minutes.
+              this.gpuCooldownUntil.set(gpu, Date.now() + 10 * 60_000);
             }
             this.log(
               "warn",
@@ -789,7 +834,9 @@ export class RuntimeManager {
 
   formatStatusDisplay(rt: AccountRuntime): string {
     if (rt.state === "booting") {
-      return `启动中 · ${rt.bootStage || "starting"} (${rt.activeStreams} req)`;
+      const elapsedSec = rt.bootStartedAt ? Math.max(0, Math.round((Date.now() - rt.bootStartedAt) / 1000)) : 0;
+      const elapsedPart = elapsedSec > 0 ? `已耗时 ${elapsedSec}s · ` : "";
+      return `启动中 · ${rt.bootStage || "starting"} (${elapsedPart}${rt.activeStreams} req)`;
     }
     if (rt.state === "stopping") {
       return "正在释放 GPU…";

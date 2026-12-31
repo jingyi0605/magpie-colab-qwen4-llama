@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { buildColabEnv, ensureSshKeyPath, readJsonSafe } from "./accounts.ts";
 import { AsyncSemaphore, sanitizeShellToken, truncateText } from "./config.ts";
 import {
@@ -259,6 +260,20 @@ export async function colabSessions(
   );
 }
 
+function readLastColabLogError(paths: AccountPaths): string {
+  try {
+    const logPath = path.join(paths.colabConfigDir, "colab.log");
+    if (!fs.existsSync(logPath)) return "";
+    const lines = fs.readFileSync(logPath, "utf8").trim().split(/\r?\n/).slice(-12);
+    const hit = [...lines]
+      .reverse()
+      .find((l) => /Failed to refresh token:|NameResolutionError|ProxyError|SSLError|invalid_grant/i.test(l));
+    return hit ? truncateText(hit.replace(/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+\s*-\s*/, ""), 240) : "";
+  } catch {
+    return "";
+  }
+}
+
 export async function colabNewGpu(
   paths: AccountPaths,
   sessionName: string,
@@ -279,6 +294,12 @@ export async function colabNewGpu(
   if (res.timedOut) throw new Error(`申请 Colab ${gpu} 超时 (75s)`);
   if (res.exitCode !== 0) {
     const combined = `${res.stderr}\n${res.stdout}`.trim();
+    if (/No valid default credentials found/i.test(combined)) {
+      const logDetail = readLastColabLogError(paths);
+      if (logDetail) {
+        throw new Error(`colab 认证/网络失败 (${gpu}): ${logDetail}`);
+      }
+    }
     throw new Error(`colab new --gpu ${gpu} failed (exit ${res.exitCode}): ${truncateText(combined, 320)}`);
   }
 }
@@ -499,7 +520,9 @@ export function spawnLocalTunnel(
     "-o",
     "ExitOnForwardFailure=yes",
     "-o",
-    "ServerAliveInterval=30",
+    "TCPKeepAlive=yes",
+    "-o",
+    "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
     "root@colab-runtime",

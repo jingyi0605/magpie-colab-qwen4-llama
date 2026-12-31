@@ -256,10 +256,48 @@ export function resolveAccountIdentity(
   };
 }
 
+const SUBPROCESS_ENV_ALLOWLIST = [
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "SSL_CERT_FILE",
+  "REQUESTS_CA_BUNDLE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "APPDATA",
+  "LOCALAPPDATA",
+] as const;
+
 export function buildColabEnv(paths: AccountPaths, cfg: PluginConfig): Record<string, string> {
+  // Build a clean allowlisted environment so unrelated host/plugin variables
+  // (e.g. Electron/Node/custom *_PROXY vars or host secrets) cannot break
+  // Python DNS resolution or leak into colab/ssh subprocesses.
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === "string") env[k] = v;
+  for (const key of SUBPROCESS_ENV_ALLOWLIST) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.length > 0) env[key] = val;
+  }
+  if (!env.PATH) {
+    env.PATH =
+      process.platform === "win32"
+        ? "C:\\Windows\\System32;C:\\Windows"
+        : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
   }
   env.HOME = paths.homeDir;
   env.XDG_CONFIG_HOME = paths.configDir;
